@@ -8,16 +8,39 @@ from aiogram.types import (
 )
 from aiogram.fsm.context import FSMContext  # «Блокнот» для запоминания ответов по шагам
 from aiogram.fsm.state import State, StatesGroup  # Инструменты для создания шагов анкеты
-from storage import (  # Подключаем наши функции работы с базой из storage.py
+from storage import (  # Подключаем функции работы с базой из storage.py
     load_data, save_data,
     time_to_min, min_to_time,
     generate_half_hour_slots, get_available_slots
 )
 
-# ================= НАСТРОЙКИ БОТА (МЕНЯТЬ ТУТ) =================
+# ================= НАСТРОЙКИ БОТА (МЕНЯТЬ В config.py) =================
 from config import TOKEN, BARBER_ID
 
 dp = Dispatcher()  # Диспетчер — распределяет входящие события по нужным функциям
+
+
+# ================= УМНЫЙ ПЕРЕВОД ВРЕМЕНИ В МИНУТЫ =================
+# Понимает любой ввод от Влада: "90", "1:20", "1:30", "1.5" и переводит в минуты
+def parse_duration_to_minutes(text: str) -> int | None:
+    text = text.strip().replace(",", ".")
+    # Вариант 1: ввели просто минуты (например, "0", "50" или "90")
+    if text.isdigit():
+        val = int(text)
+        return val if 0 <= val <= 300 else None
+    # Вариант 2: ввели через двоеточие (например, "1:20" или "1:30")
+    if ":" in text:
+        parts = text.split(":")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            val = int(parts[0]) * 60 + int(parts[1])
+            return val if 0 <= val <= 300 else None
+    # Вариант 3: ввели дробью в часах (например, "1.5" часа = 90 минут)
+    try:
+        hours = float(text)
+        val = round(hours * 60)
+        return val if 0 <= val <= 300 else None
+    except ValueError:
+        return None
 
 
 # ================= ОПИСАНИЕ ШАГОВ АНКЕТЫ (FSM) =================
@@ -31,9 +54,9 @@ class Booking(StatesGroup):  # Шаги для записи клиента
 class AdminState(StatesGroup):  # Шаги для админки Влада
     add_day = State()           # Ждём название дня/даты (например, "Сб 12.12")
     add_slots = State()         # Ждём интервал часов (например, "10-19")
-    service_name = State()      # Ждём название новой или обновляемой услуги
+    service_name = State()      # Ждём название новой услуги
     service_price = State()     # Ждём цену услуги в BYN
-    service_duration = State()  # Ждём длительность услуги в минутах (30, 60, 90...)
+    service_duration = State()  # Ждём длительность услуги (90, 1:20, 1:30, 1.5...)
 
 
 # ================= ФУНКЦИИ СОЗДАНИЯ КНОПОК =================
@@ -53,12 +76,13 @@ def get_main_kb(user_id: int) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
 
 
-# Меню услуг (берёт актуальные цены и длительность из файла barber_data.json)
+# Меню услуг (показываем только основные услуги, где время > 0)
 def get_services_kb() -> ReplyKeyboardMarkup:
     data = load_data()
     buttons = [
         [KeyboardButton(text=f"{name} ({info['price']} BYN • {info['duration']} мин)")]
         for name, info in data["prices"].items()
+        if info["duration"] > 0
     ]
     buttons.append([KeyboardButton(text="❌ Отмена")])
     return ReplyKeyboardMarkup(keyboard=buttons, resize_keyboard=True)
@@ -72,12 +96,12 @@ def get_days_kb(duration: int) -> InlineKeyboardMarkup:
         for day, slots in data["schedule"].items()
         if get_available_slots(slots, duration)
     ]
-    # Раскладываем дни сеткой по 2 кнопки в ряд (удобно на целый месяц)
+    # Раскладываем дни сеткой по 2 кнопки в ряд
     buttons = [raw_btns[i:i + 2] for i in range(0, len(raw_btns), 2)]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-# Инлайн-кнопки со свободными часами (сетка по 3 кнопки в ряд)
+# Инлайн-кнопки со свободными часами (сетка по 3 кнопки в ряд + кнопка "Назад")
 def get_slots_kb(day: str, duration: int) -> InlineKeyboardMarkup:
     data = load_data()
     raw_slots = data["schedule"].get(day, [])
@@ -87,11 +111,10 @@ def get_slots_kb(day: str, duration: int) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text=f"🕒 {t}", callback_data=f"slot:{day}:{t}")
         for t in valid_slots
     ]
-    # Нарезаем плоский список на ряды по 3 кнопки с помощью среза с шагом 3
+    # Нарезаем плоский список на ряды по 3 кнопки
     buttons = [raw_btns[i:i + 3] for i in range(0, len(raw_btns), 3)]
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад к выбору дня", callback_data="back_to_days")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
 # ================= ОБЫЧНЫЕ КОМАНДЫ И КНОПКИ МЕНЮ =================
 
 # Реакция на команду /start (приветствие менять тут)
@@ -117,12 +140,13 @@ async def show_price(message: Message):
     data = load_data()
     lines = ["✂️ <b>Актуальный прайс-лист:</b>\n"] + [
         f"• {name} — <b>{info['price']} BYN</b> ({info['duration']} мин)"
+        if info['duration'] > 0 else f"• {name} — <b>{info['price']} BYN</b>"
         for name, info in data["prices"].items()
     ]
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
-# Кнопка "📸 Портфолио" — ссылка на работы мастера (текст и ссылки менять тут)
+# Кнопка "📸 Портфолио" — ссылка на работы мастера
 @dp.message(F.text == '📸 Портфолио')
 async def show_portfolio(message: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[[
@@ -148,7 +172,8 @@ async def show_contacts(message: Message):
         parse_mode="HTML"
     )
 
-                   # ================= ПРОСМОТР И ОТМЕНА ЗАПИСИ САМИМ КЛИЕНТОМ =================
+
+# ================= ПРОСМОТР И ОТМЕНА ЗАПИСИ САМИМ КЛИЕНТОМ =================
 
 @dp.message(F.text == "❌ Моя запись")
 async def my_bookings_menu(message: Message):
@@ -206,9 +231,10 @@ async def process_client_cancel(callback: CallbackQuery, bot: Bot):
         await callback.answer("Запись не найдена.", show_alert=True)
         return
 
+    # Возвращаем все 30-минутные блоки услуги обратно в свободное расписание
     duration = time_to_min(target_booking["end_time"]) - time_to_min(target_booking["time"])
     start_m = time_to_min(time_slot)
-    restored_slots = [min_to_time(start_m + i * 30) for i in range(duration // 30)]
+    restored_slots = [min_to_time(start_m + i * 30) for i in range((duration + 29) // 30)]
 
     current_slots = set(data["schedule"].setdefault(day, []))
     current_slots.update(restored_slots)
@@ -239,13 +265,13 @@ async def start_booking(message: Message, state: FSMContext):
     await message.answer("Выберите нужную услугу 👇", reply_markup=get_services_kb())
 
 
-# Шаг 2: Клиент выбрал услугу -> узнаём её длительность и показываем доступные дни
+# Шаг 2: Клиент выбрал услугу -> предлагаем доп. услуги (0 мин) или сразу показываем дни
 @dp.message(Booking.service)
 async def process_service(message: Message, state: FSMContext):
     data = load_data()
     matched_durations = [
         info["duration"] for name, info in data["prices"].items()
-        if message.text.startswith(name)
+        if message.text.startswith(name) and info["duration"] > 0
     ]
     if not matched_durations:
         await message.answer("Пожалуйста, выберите услугу с помощью кнопок ниже 👇")
@@ -263,8 +289,53 @@ async def process_service(message: Message, state: FSMContext):
         return
 
     await state.update_data(service=message.text, duration=chosen_duration)
-    await state.set_state(Booking.day)
-    await message.answer("Отлично! Теперь выберите удобный день 👇", reply_markup=days_kb)
+
+    # Ищем в прайсе доп. услуги на 0 минут (например, Воск или Укладка)
+    addons = [
+        (idx, name, info["price"])
+        for idx, (name, info) in enumerate(data["prices"].items())
+        if info["duration"] == 0
+    ]
+
+    if addons:
+        addon_btns = [
+            [InlineKeyboardButton(text=f"➕ {name} (+{price} BYN)", callback_data=f"addon|{idx}")]
+            for idx, name, price in addons
+        ]
+        addon_btns.append([InlineKeyboardButton(text="➡️ Нет, перейти к выбору дня", callback_data="addon|none")])
+        await state.set_state(Booking.day)
+        await message.answer(
+            "Хотите добавить дополнительную услугу к стрижке? 👇",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=addon_btns)
+        )
+    else:
+        await state.set_state(Booking.day)
+        await message.answer("Отлично! Теперь выберите удобный день 👇", reply_markup=days_kb)
+
+
+# Обработка выбора дополнительной услуги (Воск и т.д.)
+@dp.callback_query(Booking.day, F.data.startswith("addon|"))
+async def process_addon(callback: CallbackQuery, state: FSMContext):
+    choice = callback.data.split("|")[1]
+    user_data = await state.get_data()
+    service_text = user_data["service"]
+    duration = user_data["duration"]
+
+    if choice != "none":
+        idx = int(choice)
+        data = load_data()
+        services = list(data.get("prices", {}).items())
+        if idx < len(services):
+            addon_name, addon_info = services[idx]
+            service_text = f"{service_text} + {addon_name} ({addon_info['price']} BYN)"
+            await state.update_data(service=service_text)
+
+    await callback.message.edit_text(
+        f"Выбрано: <b>{service_text}</b>\nТеперь выберите удобный день 👇",
+        reply_markup=get_days_kb(duration),
+        parse_mode="HTML"
+    )
+    await callback.answer()
 
 
 # Шаг 3: Клиент нажал на день -> показываем сетку свободного времени
@@ -283,6 +354,17 @@ async def process_day(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
+
+# Возврат назад к выбору дня, если не подошло время
+@dp.callback_query(Booking.time, F.data == "back_to_days")
+async def process_back_to_days(callback: CallbackQuery, state: FSMContext):
+    user_data = await state.get_data()
+    await state.set_state(Booking.day)
+    await callback.message.edit_text(
+        "Выберите удобный день 👇",
+        reply_markup=get_days_kb(user_data["duration"])
+    )
+    await callback.answer()
 
 # Шаг 4: Клиент выбрал время -> проверяем, записывался ли он раньше (автозаполнение контакта)
 @dp.callback_query(Booking.time, F.data.startswith("slot:"))
@@ -309,7 +391,7 @@ async def process_slot(callback: CallbackQuery, state: FSMContext):
             resize_keyboard=True
         )
         await callback.message.answer(
-            f"Нажмите кнопку ниже, чтобы использовать сохранённые данные, или напишите новые <b>имя и телефон</b> 👇",
+            "Нажмите кнопку ниже, чтобы использовать сохранённые данные, или напишите новые <b>имя и телефон</b> 👇",
             reply_markup=contact_kb,
             parse_mode="HTML"
         )
@@ -321,7 +403,7 @@ async def process_slot(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-# Шаг 5 (Финал): Клиент ввёл телефон -> запоминаем контакт, занимаем слоты и шлём заявку Владу
+# Шаг 5 (Финал): Клиент ввёл телефон -> проверяем, не заняли ли окно, сохраняем и шлём заявку Владу
 @dp.message(Booking.phone)
 async def process_phone(message: Message, state: FSMContext, bot: Bot):
     user_data = await state.get_data()
@@ -331,13 +413,23 @@ async def process_phone(message: Message, state: FSMContext, bot: Bot):
     duration = user_data["duration"]
 
     start_m = time_to_min(time_slot)
-    slots_to_book = {min_to_time(start_m + i * 30) for i in range(duration // 30)}
+    slots_to_book = {min_to_time(start_m + i * 30) for i in range((duration + 29) // 30)}
 
     data = load_data()
-    # Запоминаем имя и телефон клиента в базе постоянных клиентов
+
+    # ЗАЩИТА: проверяем, что все нужные слоты всё ещё свободны (никто не опередил за эти секунды)
+    available_now = set(data.get("schedule", {}).get(day, []))
+    if not slots_to_book.issubset(available_now):
+        await message.answer(
+            "😔 Упс! Пока вы вводили данные, это время уже успели занять. Выберите другое окно 👇",
+            reply_markup=get_main_kb(message.from_user.id)
+        )
+        await state.clear()
+        return
+
+    # Запоминаем контакт клиента (если это не сам Влад записывает клиента вручную)
     if message.from_user.id != BARBER_ID:
         data["clients"][str(message.from_user.id)] = message.text.strip()
-
 
     if day in data["schedule"]:
         data["schedule"][day] = [s for s in data["schedule"][day] if s not in slots_to_book]
@@ -416,8 +508,9 @@ async def process_barber_decision(callback: CallbackQuery, bot: Bot):
             parse_mode="HTML"
         )
     else:
+        # ИСПРАВЛЕНО: используем (duration + 29) // 30, чтобы не терялся слот при услугах на 45/50/80 мин
         start_m = time_to_min(time_slot)
-        restored_slots = [min_to_time(start_m + i * 30) for i in range(duration // 30)]
+        restored_slots = [min_to_time(start_m + i * 30) for i in range((duration + 29) // 30)]
 
         current_slots = set(data["schedule"].setdefault(day, []))
         current_slots.update(restored_slots)
@@ -470,7 +563,7 @@ async def show_barber_bookings(message: Message):
 async def open_admin_panel(message: Message):
     admin_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Добавить рабочий день", callback_data="adm:add_day")],
-        [InlineKeyboardButton(text="⏰ Закрыть / открыть слот (обед)", callback_data="adm:toggle_slot_menu")],
+        [InlineKeyboardButton(text="⏰ Закрыть слот (обед / перерыв)", callback_data="adm:toggle_slot_menu")],
         [InlineKeyboardButton(text="🗑 Удалить день из расписания", callback_data="adm:del_day_menu")],
         [InlineKeyboardButton(text="✂️ Добавить / изменить услугу", callback_data="adm:edit_srv")],
         [InlineKeyboardButton(text="❌ Удалить услугу из прайса", callback_data="adm:del_srv_menu")]
@@ -506,11 +599,13 @@ async def admin_add_day_process(message: Message, state: FSMContext):
 @dp.message(AdminState.add_slots, F.from_user.id == BARBER_ID)
 async def admin_add_slots_process(message: Message, state: FSMContext):
     try:
-        start_h, end_h = map(int, message.text.strip().split("-"))
+        # Убираем ":00", если Влад ввёл "10:00-19:00" вместо "10-19"
+        clean_text = message.text.strip().replace(":00", "")
+        start_h, end_h = map(int, clean_text.split("-"))
         if not (0 <= start_h < end_h <= 24):
             raise ValueError
     except ValueError:
-        await message.answer("❌ Неверный формат. Введите два числа через дефис, например: <b>10-19</b>", parse_mode="HTML")
+        await message.answer("❌ Неверный формат. Введите часы работы через дефис, например: <b>10-19</b>", parse_mode="HTML")
         return
 
     user_data = await state.get_data()
@@ -529,7 +624,7 @@ async def admin_add_slots_process(message: Message, state: FSMContext):
     )
 
 
-# --- 2. ЗАКРЫТИЕ / ОТКРЫТИЕ ОТДЕЛЬНОГО СЛОТА (ПЕРЕРЫВ НА ОБЕД ИЛИ ЛИЧНЫЕ ДЕЛА) ---
+# --- 2. ЗАКРЫТИЕ ОТДЕЛЬНОГО СЛОТА (ПЕРЕРЫВ НА ОБЕД ИЛИ ЛИЧНЫЕ ДЕЛА) ---
 @dp.callback_query(F.data == "adm:toggle_slot_menu")
 async def admin_toggle_slot_days(callback: CallbackQuery):
     if callback.from_user.id != BARBER_ID:
@@ -545,13 +640,12 @@ async def admin_toggle_slot_days(callback: CallbackQuery):
         for idx, day in enumerate(days)
     ]
     await callback.message.edit_text(
-        "Выберите день, в котором нужно закрыть или открыть конкретный слот:",
+        "Выберите день, в котором нужно закрыть конкретный слот:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
     )
     await callback.answer()
 
 
-# Показываем сетку всех слотов дня (нажатие убирает свободный слот из графика)
 @dp.callback_query(F.data.startswith("ts_day|"))
 async def admin_toggle_slot_list(callback: CallbackQuery):
     if callback.from_user.id != BARBER_ID:
@@ -583,7 +677,6 @@ async def admin_toggle_slot_list(callback: CallbackQuery):
     await callback.answer()
 
 
-# Закрываем выбранный слот и сразу обновляем сетку кнопок
 @dp.callback_query(F.data.startswith("ts_off|"))
 async def admin_toggle_slot_off(callback: CallbackQuery):
     if callback.from_user.id != BARBER_ID:
@@ -663,7 +756,7 @@ async def admin_del_day_confirm(callback: CallbackQuery):
     await callback.answer()
 
 
-# --- 4. ДОБАВЛЕНИЕ / ИЗМЕНЕНИЕ УСЛУГИ (ЦЕНА И ДЛИТЕЛЬНОСТЬ В МИНУТАХ) ---
+# --- 4. ДОБАВЛЕНИЕ / ИЗМЕНЕНИЕ УСЛУГИ (ЦЕНА И ДЛИТЕЛЬНОСТЬ) ---
 @dp.callback_query(F.data == "adm:edit_srv")
 async def admin_edit_service_start(callback: CallbackQuery):
     if callback.from_user.id != BARBER_ID:
@@ -671,12 +764,10 @@ async def admin_edit_service_start(callback: CallbackQuery):
     data = load_data()
     services = list(data.get("prices", {}).keys())
 
-    # Генерируем кнопки для существующих услуг (используем индекс, чтобы не превысить лимит 64 байта)
     buttons = [
         [InlineKeyboardButton(text=f"✏️ {srv}", callback_data=f"ed_srv|{idx}")]
         for idx, srv in enumerate(services)
     ]
-    # В самый низ добавляем кнопку создания новой услуги с нуля
     buttons.append([InlineKeyboardButton(text="➕ Добавить новую услугу", callback_data="ed_srv|new")])
 
     await callback.message.edit_text(
@@ -692,7 +783,6 @@ async def admin_edit_service_choice(callback: CallbackQuery, state: FSMContext):
         return
     choice = callback.data.split("|")[1]
 
-    # Если нажали "Добавить новую" — просим ввести название руками
     if choice == "new":
         await state.set_state(AdminState.service_name)
         await callback.message.answer(
@@ -701,7 +791,6 @@ async def admin_edit_service_choice(callback: CallbackQuery, state: FSMContext):
             reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌ Отмена")]], resize_keyboard=True)
         )
     else:
-        # Если выбрали из списка — сразу запоминаем название и переходим к цене
         idx = int(choice)
         data = load_data()
         services = list(data.get("prices", {}).keys())
@@ -713,60 +802,58 @@ async def admin_edit_service_choice(callback: CallbackQuery, state: FSMContext):
         await state.update_data(srv_name=srv_name)
         await state.set_state(AdminState.service_price)
         await callback.message.answer(
-            f"Выбрана услуга: <b>{srv_name}</b>\nВведите новую <b>стоимость в BYN</b> (просто число, например: 35):",
+            f"Выбрана услуга: <b>{srv_name}</b>\nВведите новую <b>стоимость в BYN</b> (просто число, например: 45):",
             parse_mode="HTML",
             reply_markup=ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="❌ Отмена")]], resize_keyboard=True)
         )
     await callback.answer()
 
-
 @dp.message(AdminState.service_name, F.from_user.id == BARBER_ID)
 async def admin_service_name_process(message: Message, state: FSMContext):
     await state.update_data(srv_name=message.text.strip())
     await state.set_state(AdminState.service_price)
-    await message.answer("Введите <b>стоимость услуги в BYN</b> (просто число, например: 35):", parse_mode="HTML")
-
+    await message.answer("Введите <b>стоимость услуги в BYN</b> (просто число, например: 45):", parse_mode="HTML")
 
 @dp.message(AdminState.service_price, F.from_user.id == BARBER_ID)
 async def admin_service_price_process(message: Message, state: FSMContext):
     if not message.text.strip().isdigit():
-        await message.answer("❌ Введите цену целым числом, например: 35", parse_mode="HTML")
+        await message.answer("❌ Введите цену целым числом, например: 45", parse_mode="HTML")
         return
     await state.update_data(srv_price=int(message.text.strip()))
     await state.set_state(AdminState.service_duration)
     await message.answer(
-        "Теперь введите <b>длительность услуги в минутах</b>, кратную 30 (например: 30, 60, 90 или 120):",
+        "Теперь введите <b>длительность услуги</b>:\n\n"
+        "• В минутах: например <b>60</b> или <b>80</b>\n"
+        "• В часах: например <b>1:20</b> или <b>1:30</b>\n"
+        "• Введите <b>0</b> — если услуга без отдельного времени (например, <i>воск</i> или <i>укладка</i>, чтобы не занимать слоты в расписании)",
         parse_mode="HTML"
     )
 
-
 @dp.message(AdminState.service_duration, F.from_user.id == BARBER_ID)
 async def admin_service_duration_process(message: Message, state: FSMContext):
-    text = message.text.strip()
-    # Проверяем, что введено число >= 30 и оно делится на 30 без остатка
-    if not text.isdigit() or int(text) < 30 or int(text) % 30 != 0:
+    duration = parse_duration_to_minutes(message.text)
+    if duration is None:
         await message.answer(
-            "❌ Длительность должна быть числом, кратным 30 минутам (например: 30, 60, 90):",
+            "❌ Не понял время. Введите в минутах (<b>50</b>, <b>90</b>), в часах (<b>1:20</b>, <b>1:30</b>) или <b>0</b> (если услуга без времени):",
             parse_mode="HTML"
         )
         return
 
-    duration = int(text)
     user_data = await state.get_data()
     name = user_data["srv_name"]
     price = user_data["srv_price"]
 
     data = load_data()
-    data["prices"][name] = {"price": price, "duration": duration}  # Сохраняем или обновляем услугу в прайсе
+    data["prices"][name] = {"price": price, "duration": duration}
     save_data(data)
 
     await state.clear()
+    time_info = f" ({duration} мин)" if duration > 0 else " (без привязки ко времени)"
     await message.answer(
-        f"✅ Услуга сохранена в прайс:\n✂️ <b>{name}</b> — {price} BYN ({duration} мин)",
+        f"✅ Услуга сохранена в прайс:\n✂️ <b>{name}</b> — {price} BYN{time_info}",
         parse_mode="HTML",
         reply_markup=get_main_kb(message.from_user.id)
     )
-
 
 # --- 5. УДАЛЕНИЕ УСЛУГИ ИЗ ПРАЙСА ---
 @dp.callback_query(F.data == "adm:del_srv_menu")
@@ -789,7 +876,6 @@ async def admin_del_srv_menu(callback: CallbackQuery):
     )
     await callback.answer()
 
-
 @dp.callback_query(F.data.startswith("del_srv|"))
 async def admin_del_srv_confirm(callback: CallbackQuery):
     if callback.from_user.id != BARBER_ID:
@@ -808,15 +894,12 @@ async def admin_del_srv_confirm(callback: CallbackQuery):
         )
     await callback.answer()
 
-
 # ================= ЗАПУСК БОТА =================
-
 async def main():
     bot = Bot(token=TOKEN)
-    await bot.delete_webhook(drop_pending_updates=True)  # Игнорируем старые сообщения, пришедшие пока бот был выключен
+    await bot.delete_webhook(drop_pending_updates=True)
     print("Бот барбера Владислава запущен!")
-    await dp.start_polling(bot)  # Запускаем бесконечный опрос серверов Telegram
-
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())

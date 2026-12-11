@@ -55,7 +55,7 @@ def generate_half_hour_slots(start_hour: int, end_hour: int) -> list[str]:
 
 
 def get_available_slots(day_slots: list[str], duration: int) -> list[str]:
-    needed_blocks = duration // 30
+    needed_blocks = (duration + 29) // 30  # Округляем вверх до 30-минутных блоков (50 мин = 2 блока)
     slots_set = set(day_slots)
     return [
         t for t in day_slots
