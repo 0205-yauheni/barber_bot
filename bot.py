@@ -1,3 +1,4 @@
+import os  # Для чтения переменных окружения на сервере Bothost
 import asyncio  # Библиотека для асинхронной работы
 from aiogram import Bot, Dispatcher, F  # Бот, Диспетчер и Фильтр текста (F)
 from aiogram.filters import CommandStart  # Фильтр для команды /start
@@ -14,8 +15,12 @@ from storage import (  # Подключаем функции работы с б�
     generate_half_hour_slots, get_available_slots
 )
 
-# ================= НАСТРОЙКИ БОТА (МЕНЯТЬ В config.py) =================
-from config import TOKEN, BARBER_ID
+# ================= НАСТРОЙКИ БОТА (БЕРЁТ ИЗ СЕРВЕРА ИЛИ ИЗ config.py) =================
+try:
+    from config import TOKEN, BARBER_ID
+except ImportError:
+    TOKEN = os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
+    BARBER_ID = int(os.getenv("BARBER_ID", "636499482"))
 
 dp = Dispatcher()  # Диспетчер — распределяет входящие события по нужным функциям
 
