@@ -20,7 +20,7 @@ try:
     from config import TOKEN, BARBER_ID
 except ImportError:
     TOKEN = os.getenv("TOKEN") or os.getenv("BOT_TOKEN")
-    BARBER_ID = int(os.getenv("BARBER_ID", "636499482"))
+    BARBER_ID = int(os.getenv("BARBER_ID", "682264805"))
 
 dp = Dispatcher()  # Диспетчер — распределяет входящие события по нужным функциям
 
